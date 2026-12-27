@@ -6,8 +6,9 @@ import { compileFunction } from "node:vm";
 // Keep the single-file Workers deployment entry unchanged.
 const source = readFileSync(new URL("../_worker.js", import.meta.url), "utf8");
 const load = compileFunction(source.replace("export default {", "const worker = {") +
+  "\nif (resolveDNS) DoH查询 = resolveDNS;" +
   "\nreturn { 获取拨号配置, 创建DNS转发器, 查询DNS, 转发木马UDP数据, 创建上行写入队列, 创建下行Grain发送器, forwardataTCP, connectStreams };",
-  ["WebSocket", "setTimeout", "clearTimeout"], { filename: "_worker.js" });
+  ["WebSocket", "setTimeout", "clearTimeout", "resolveDNS"], { filename: "_worker.js" });
 class Socket {
   static OPEN = 1;
   readyState = 1;
@@ -23,7 +24,32 @@ test("dial settings are isolated and explicit values override CMCC", () => {
   const cmcc = { cf: { country: "CN", asn: 9808 } };
   assert.equal(api.获取拨号配置({}, cmcc).TCP并发拨号数, 1);
   assert.equal(api.获取拨号配置({ TCP_CONCURRENT_DIAL: "3" }, cmcc).TCP并发拨号数, 3);
-  assert.deepEqual(api.获取拨号配置({}, {}), { TCP并发拨号数: 2, 反代并发拨号数: 1, 预加载竞速拨号: false });
+  assert.deepEqual(api.获取拨号配置({}, {}), { TCP并发拨号数: 1, 预加载拨号上限: 1, 反代并发拨号数: 1, 预加载竞速拨号: false });
+});
+
+test("direct dial counts follow distinct preloaded addresses and explicit overrides", async () => {
+  const host = "test.invalid", ip = "192.0.2.1", other = "192.0.2.2";
+  const preload = { PRELOAD_RACE_DIAL: "true" };
+  async function dial(env, ips = [], cf = {}, address = host) {
+    const targets = [];
+    const worker = load(Socket, setTimeout, clearTimeout, (_, type) =>
+      type === "A" ? ips.map(data => ({ type: 1, data })) : []);
+    const request = { cf, fetcher: { connect({ hostname }) {
+      targets.push(hostname);
+      return { opened: Promise.resolve(), close() {} };
+    } } };
+    const context = { 拨号配置: worker.获取拨号配置(env, request) };
+    await worker.forwardataTCP(address, 443, bytes(), new Socket(), null, {}, "", request, context, false, null, true);
+    return targets;
+  }
+  assert.deepEqual(await dial({}), [host]);
+  assert.deepEqual(await dial(preload), [host]);
+  assert.deepEqual(await dial(preload, [], {}, ip), [ip]);
+  assert.deepEqual(await dial(preload, [ip, ip]), [ip]);
+  assert.deepEqual(await dial(preload, [ip, ip, other]), [ip, other]);
+  assert.deepEqual(await dial(preload, [ip, other], { country: "CN", asn: 9808 }), [ip]);
+  assert.deepEqual(await dial({ TCP_CONCURRENT_DIAL: "2" }), [host, host]);
+  assert.deepEqual(await dial({ ...preload, TCP_CONCURRENT_DIAL: "1" }, [ip, other]), [ip]);
 });
 
 function resolver(reply) {
@@ -86,7 +112,7 @@ test("direct dial clears timers and never retries an ambiguous first write", asy
       writable: new WritableStream({ write() { writes++; throw Error("partial write"); } }) };
   } } };
   await assert.rejects(worker.forwardataTCP("test.invalid", 443, bytes(7), new Socket(), null, {}, "", request), /partial write/);
-  assert.deepEqual([connections, writes, closed, timers.size], [2, 1, 2, 0]);
+  assert.deepEqual([connections, writes, closed, timers.size], [1, 1, 1, 0]);
 });
 
 test("a silent EOF after the first write closes the session without redial", async () => {

@@ -7,12 +7,14 @@ const WS早期数据最大字节 = 8 * 1024, WS早期数据最大头长度 = Mat
 const 上行合包目标字节 = 20 * 1024, 上行队列最大字节 = 16 * 1024 * 1024, 上行队列最大条目 = 4096;
 const 下行Grain包字节 = 32 * 1024, 下行Grain尾部阈值 = 512, 下行Grain低水位字节 = Math.max(4096, 下行Grain尾部阈值 * 12), 下行Grain最大等待轮次 = 4;
 function 获取拨号配置(env, request) {
-	const 默认并发数 = 识别运营商(request) === 'cmcc' ? 1 : 2;
+	const 预加载竞速拨号 = ['1', 'true'].includes(env.PRELOAD_RACE_DIAL);
+	const 默认预加载上限 = 预加载竞速拨号 && 识别运营商(request) !== 'cmcc' ? 2 : 1;
 	const 并发数 = (value, fallback) => Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : fallback;
 	return {
-		TCP并发拨号数: 并发数(env.TCP_CONCURRENT_DIAL, 默认并发数),
+		TCP并发拨号数: 并发数(env.TCP_CONCURRENT_DIAL, 1),
+		预加载拨号上限: 并发数(env.TCP_CONCURRENT_DIAL, 默认预加载上限),
 		反代并发拨号数: 并发数(env.PROXY_CONCURRENT_DIAL, 1),
-		预加载竞速拨号: ['1', 'true'].includes(env.PRELOAD_RACE_DIAL)
+		预加载竞速拨号
 	};
 }
 ///////////////////////////////////////////////////////查杀特征码///////////////////////////////////////////////
@@ -2141,7 +2143,7 @@ async function SSAEAD解密(cryptoKey, nonceCounter, ciphertext) {
 }
 
 async function forwardataTCP(host, portNum, rawData, ws, respHeader, remoteConnWrapper, yourUUID, request = null, 反代上下文 = {}, 允许木马反代 = false, 木马反代首包数据 = null, 仅建立连接 = false) {
-	const { TCP并发拨号数, 反代并发拨号数, 预加载竞速拨号 } = 反代上下文.拨号配置 ?? 获取拨号配置({}, request);
+	const { TCP并发拨号数, 预加载拨号上限, 反代并发拨号数, 预加载竞速拨号 } = 反代上下文.拨号配置 ?? 获取拨号配置({}, request);
 	const ctx反代IP = 反代上下文.反代IP || '';
 	const ctx代理类型 = 反代上下文.代理类型 !== undefined ? 反代上下文.代理类型 : null;
 	const ctx代理全局 = 反代上下文.代理全局 !== undefined ? 反代上下文.代理全局 : false;
@@ -2244,7 +2246,7 @@ async function forwardataTCP(host, portNum, rawData, ws, respHeader, remoteConnW
 			const data = r.data;
 			return r.type === 28 && typeof data === 'string' && isIPHostname(data) ? [data] : [];
 		}))];
-		const 拨号上限 = Math.max(1, TCP并发拨号数 | 0);
+		const 拨号上限 = 预加载拨号上限;
 		const ipList = ipv4List.length >= 拨号上限
 			? ipv4List.slice(0, 拨号上限)
 			: ipv4List.concat(ipv6List.slice(0, 拨号上限 - ipv4List.length));
