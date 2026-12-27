@@ -6,7 +6,15 @@ const Pages静态页面 = 'https://beicause.github.io/EDT-Pages.github.io', EDT_
 const WS早期数据最大字节 = 8 * 1024, WS早期数据最大头长度 = Math.ceil(WS早期数据最大字节 * 4 / 3) + 4;
 const 上行合包目标字节 = 20 * 1024, 上行队列最大字节 = 16 * 1024 * 1024, 上行队列最大条目 = 4096;
 const 下行Grain包字节 = 32 * 1024, 下行Grain尾部阈值 = 512, 下行Grain低水位字节 = Math.max(4096, 下行Grain尾部阈值 * 12), 下行Grain最大等待轮次 = 4;
-let TCP并发拨号数 = 2, 反代并发拨号数 = 1, 预加载竞速拨号 = false;
+function 获取拨号配置(env, request) {
+	const 默认并发数 = 识别运营商(request) === 'cmcc' ? 1 : 2;
+	const 并发数 = (value, fallback) => Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : fallback;
+	return {
+		TCP并发拨号数: 并发数(env.TCP_CONCURRENT_DIAL, 默认并发数),
+		反代并发拨号数: 并发数(env.PROXY_CONCURRENT_DIAL, 1),
+		预加载竞速拨号: ['1', 'true'].includes(env.PRELOAD_RACE_DIAL)
+	};
+}
 ///////////////////////////////////////////////////////查杀特征码///////////////////////////////////////////////
 const 特征码字典 = [
 	(Proxy.name + "IP").toUpperCase(),
@@ -36,11 +44,7 @@ export default {
 		const hosts = env.HOST ? (await 整理成数组(env.HOST)).map(h => h.toLowerCase().replace(/^https?:\/\//, '').split('/')[0].split(':')[0]) : [url.hostname];
 		const host = hosts[0];
 		const 访问路径 = url.pathname.slice(1).toLowerCase();
-		调试日志打印 = ['1', 'true'].includes(env.DEBUG) || 调试日志打印;
-		预加载竞速拨号 = ['1', 'true'].includes(env.PRELOAD_RACE_DIAL) || 预加载竞速拨号;
-		反代并发拨号数 = Math.max(1, Number(env.PROXY_CONCURRENT_DIAL) || 反代并发拨号数);
-		TCP并发拨号数 = Math.max(1, Number(env.TCP_CONCURRENT_DIAL) || TCP并发拨号数);
-		if (!env.TCP_CONCURRENT_DIAL && TCP并发拨号数 !== 1 && 识别运营商(request) === 'cmcc') TCP并发拨号数 = 1;
+		调试日志打印 = ['1', 'true'].includes(env.DEBUG);
 		let 默认反代IP = (`${request.cf.colo}.${特征码字典[0]}.${特征码字典[1]}SsSs.nEt`).toLowerCase(), 默认反代兜底 = true;
 		if (env.PROXYIP) {
 			const proxyIPs = await 整理成数组(env.PROXYIP);
@@ -73,10 +77,12 @@ export default {
 			}
 		} else if (管理员密码 && upgradeHeader === 'websocket') {// WebSocket代理
 			const 反代上下文 = await 反代参数获取(url, userID, 默认反代IP, 默认反代兜底);
+			反代上下文.拨号配置 = 获取拨号配置(env, request);
 			log(`[WebSocket] 命中请求: ${url.pathname}${url.search}`);
 			return await 处理WS请求(request, userID, url, 反代上下文);
 		} else if (管理员密码 && !访问路径.startsWith('admin/') && 访问路径 !== 'login' && request.method === 'POST') {// gRPC/埃克斯HTTP代理
 			const 反代上下文 = await 反代参数获取(url, userID, 默认反代IP, 默认反代兜底);
+			反代上下文.拨号配置 = 获取拨号配置(env, request);
 			const 命中埃克斯HTTP特征 = !!request.headers.get(本机标识头) || !!url.searchParams.get(本机标识键);
 			if (!命中埃克斯HTTP特征 && contentType.startsWith('application/grpc')) {
 				log(`[gRPC] 命中请求: ${url.pathname}${url.search}`);
@@ -643,7 +649,7 @@ async function 处理埃克斯HTTP请求(request, yourUUID, 反代上下文 = {}
 
 	try { reader.releaseLock() } catch (e) { }
 
-	const remoteConnWrapper = { socket: null, connectingPromise: null, retryConnect: null, downlinkDrain: Promise.resolve() };
+	const remoteConnWrapper = { socket: null, connectingPromise: null, 已提交数据: false, downlinkDrain: Promise.resolve() };
 	const abortController = new AbortController();
 	let 已清理 = false;
 	const 清理 = (reason) => {
@@ -719,6 +725,7 @@ async function 处理埃克斯HTTP请求(request, yourUUID, 反代上下文 = {}
 
 function 处理埃克斯HTTPUDP请求(首包, reader, request, 反代上下文, responseHeaders) {
 	const 木马UDP上下文 = { 缓存: new Uint8Array(0), 反代地址: 反代上下文.木马反代地址 };
+	const 转发DNS = 创建DNS转发器(request);
 	return new Response(new ReadableStream({
 		async start(controller) {
 			let 已关闭 = false;
@@ -757,7 +764,7 @@ function 处理埃克斯HTTPUDP请求(首包, reader, request, 反代上下文, 
 				}
 				if (!(首包.协议 === 'trojan' && 木马UDP上下文.反代地址) && 首包.rawData?.byteLength) {
 					if (首包.协议 === 'trojan') await 转发木马UDP数据(首包.rawData, 叉桥, 木马UDP上下文, request);
-					else await forwardataudp(首包.rawData, 叉桥, udpRespHeader, request);
+					else await 转发DNS(首包.rawData, 叉桥, udpRespHeader);
 					udpRespHeader = null;
 				}
 				while (true) {
@@ -765,7 +772,7 @@ function 处理埃克斯HTTPUDP请求(首包, reader, request, 反代上下文, 
 					if (done) break;
 					if (!value || value.byteLength === 0) continue;
 					if (首包.协议 === 'trojan') await 转发木马UDP数据(value, 叉桥, 木马UDP上下文, request);
-					else await forwardataudp(value, 叉桥, udpRespHeader, request);
+					else await 转发DNS(value, 叉桥, udpRespHeader);
 					udpRespHeader = null;
 				}
 			} catch (err) {
@@ -988,10 +995,11 @@ async function 读取埃克斯HTTP首包(reader, token) {
 async function 处理gRPC请求(request, yourUUID, 反代上下文 = {}) {
 	if (!request.body) return new Response('Bad Request', { status: 400 });
 	const reader = request.body.getReader();
-	const remoteConnWrapper = { socket: null, connectingPromise: null, retryConnect: null, downlinkDrain: Promise.resolve() };
+	const remoteConnWrapper = { socket: null, connectingPromise: null, 已提交数据: false, downlinkDrain: Promise.resolve() };
 	const 失效远端连接 = () => 失效TCP连接世代(remoteConnWrapper);
 	let isDnsQuery = false;
 	const 木马UDP上下文 = { 缓存: new Uint8Array(0), 反代地址: 反代上下文.木马反代地址 };
+	const 转发DNS = 创建DNS转发器(request);
 	let 判断是否是木马 = null;
 	let 当前写入Socket = null;
 	let 远端写入器 = null;
@@ -1125,17 +1133,13 @@ async function 处理gRPC请求(request, yourUUID, 反代上下文 = {}) {
 					return 远端写入器;
 				},
 				获取连接任务: () => remoteConnWrapper.connectingPromise,
-				释放写入器: 释放远端写入器,
-				重试连接: async () => {
-					if (typeof remoteConnWrapper.retryConnect !== 'function') throw new Error('retry unavailable');
-					await remoteConnWrapper.retryConnect();
-				},
+				提交数据: () => { remoteConnWrapper.已提交数据 = true; },
 				关闭连接,
 				名称: 'gRPC上行'
 			});
 
-			const 写入远端 = async (payload, allowRetry = true) => {
-				return 上行写入队列.写入并等待(payload, allowRetry);
+			const 写入远端 = async (payload) => {
+				return 上行写入队列.写入并等待(payload);
 			};
 
 			let 转发失败 = false;
@@ -1176,7 +1180,7 @@ async function 处理gRPC请求(request, yourUUID, 反代上下文 = {}) {
 						if (!payload.byteLength) continue;
 						if (isDnsQuery) {
 							if (判断是否是木马) await 转发木马UDP数据(payload, grpcBridge, 木马UDP上下文, request);
-							else await forwardataudp(payload, grpcBridge, null, request);
+							else await 转发DNS(payload, grpcBridge, null);
 							continue;
 						}
 						if (remoteConnWrapper.socket || remoteConnWrapper.connectingPromise) {
@@ -1221,7 +1225,7 @@ async function 处理gRPC请求(request, yourUUID, 反代上下文 = {}) {
 								const rawData = rawClientData;
 								if (isDnsQuery) {
 									if (判断是否是木马) await 转发木马UDP数据(rawData, grpcBridge, 木马UDP上下文, request);
-									else await forwardataudp(rawData, grpcBridge, null, request);
+									else await 转发DNS(rawData, grpcBridge, null);
 								}
 								else await forwardataTCP(hostname, port, rawData, grpcBridge, null, remoteConnWrapper, yourUUID, request, 反代上下文);
 							}
@@ -1302,11 +1306,12 @@ async function 处理WS请求(request, yourUUID, url, 反代上下文 = {}) {
 	try { (/** @type {any} */ (serverSock)).accept({ allowHalfOpen: true }) }
 	catch (_) { serverSock.accept() }
 	serverSock.binaryType = 'arraybuffer';
-	let remoteConnWrapper = { socket: null, connectingPromise: null, retryConnect: null, downlinkDrain: Promise.resolve() };
+	let remoteConnWrapper = { socket: null, connectingPromise: null, 已提交数据: false, downlinkDrain: Promise.resolve() };
 	const 失效远端连接 = () => 失效TCP连接世代(remoteConnWrapper);
 	let isDnsQuery = false;
 	let 判断是否是木马 = null;
 	const 木马UDP上下文 = { 缓存: new Uint8Array(0), 反代地址: 反代上下文.木马反代地址 };
+	const 转发DNS = 创建DNS转发器(request);
 	const earlyDataHeader = request.headers.get('sec-websocket-protocol') || '';
 	const SS模式禁用EarlyData = !!url.searchParams.get('enc');
 	let WS上行写入队列 = null;
@@ -1382,17 +1387,13 @@ async function 处理WS请求(request, yourUUID, url, 反代上下文 = {}) {
 			return 远端写入器;
 		},
 		获取连接任务: () => remoteConnWrapper.connectingPromise,
-		释放写入器: 释放远端写入器,
-		重试连接: async () => {
-			if (typeof remoteConnWrapper.retryConnect !== 'function') throw new Error('retry unavailable');
-			await remoteConnWrapper.retryConnect();
-		},
+		提交数据: () => { remoteConnWrapper.已提交数据 = true; },
 		关闭连接: err => 处理WS显式传输错误(err),
 		名称: 'WS上行'
 	});
 
-	const 写入远端 = async (chunk, allowRetry = true) => {
-		return 上行写入队列.写入(chunk, allowRetry);
+	const 写入远端 = async (chunk) => {
+		return 上行写入队列.写入(chunk);
 	};
 
 	const 获取SS上下文 = async () => {
@@ -1590,7 +1591,7 @@ async function 处理WS请求(request, yourUUID, url, 反代上下文 = {}) {
 			}
 			let 已写入 = false;
 			try {
-				已写入 = await 写入远端(明文块, false);
+				已写入 = await 写入远端(明文块);
 			} catch (err) {
 				if ((/** @type {any} */ (err))?.isQueueOverflow) throw err;
 				已写入 = false;
@@ -1645,7 +1646,7 @@ async function 处理WS请求(request, yourUUID, url, 反代上下文 = {}) {
 		let 当前块字节 = null;
 		if (isDnsQuery) {
 			if (判断是否是木马) return await 转发木马UDP数据(chunk, serverSock, 木马UDP上下文, request);
-			return await forwardataudp(chunk, serverSock, null, request);
+			return await 转发DNS(chunk, serverSock, null);
 		}
 		if (判断协议类型 === 'ss') {
 			await 处理SS数据(chunk);
@@ -1709,7 +1710,7 @@ async function 处理WS请求(request, yourUUID, url, 反代上下文 = {}) {
 			const rawData = rawClientData;
 			if (isDnsQuery) {
 				if (判断是否是木马) return 转发木马UDP数据(rawData, serverSock, 木马UDP上下文, request);
-				return forwardataudp(rawData, serverSock, respHeader, request);
+				return 转发DNS(rawData, serverSock, respHeader);
 			}
 			await forwardataTCP(hostname, port, rawData, serverSock, respHeader, remoteConnWrapper, yourUUID, request, 反代上下文);
 		}
@@ -1834,18 +1835,6 @@ async function 连接木马反代(首包数据, TCP连接, 木马反代目标) {
 	} finally {
 		try { writer?.releaseLock() } catch (e) { }
 	}
-}
-
-function 提取木马反代握手数据(首包数据, rawData) {
-	const 首包 = 数据转Uint8Array(首包数据);
-	const payload = 数据转Uint8Array(rawData);
-	if (!payload.byteLength) return 首包;
-	const 握手长度 = 首包.byteLength - payload.byteLength;
-	if (握手长度 <= 0) return 首包;
-	for (let i = 0; i < payload.byteLength; i++) {
-		if (首包[握手长度 + i] !== payload[i]) return 首包;
-	}
-	return 首包.subarray(0, 握手长度);
 }
 
 async function 转发木马UDP反代数据(chunk, webSocket, 上下文, request) {
@@ -2083,39 +2072,15 @@ async function 转发木马UDP数据(chunk, webSocket, 上下文, request) {
 		if (port !== 53) throw new Error('UDP is not supported');
 		if (!payload.byteLength) continue;
 
-		let tcpDNS查询 = payload;
-		if (payload.byteLength < 2 || ((payload[0] << 8) | payload[1]) !== payload.byteLength - 2) {
-			tcpDNS查询 = new Uint8Array(payload.byteLength + 2);
-			tcpDNS查询[0] = (payload.byteLength >>> 8) & 0xff;
-			tcpDNS查询[1] = payload.byteLength & 0xff;
-			tcpDNS查询.set(payload, 2);
-		}
-
-		const dns响应上下文 = { 缓存: new Uint8Array(0) };
-		await forwardataudp(tcpDNS查询, webSocket, null, request, (dnsRespChunk) => {
-			const 当前响应块 = 数据转Uint8Array(dnsRespChunk);
-			const 响应输入 = dns响应上下文.缓存.byteLength ? 拼接字节数据(dns响应上下文.缓存, 当前响应块) : 当前响应块;
-			const 响应帧列表 = [];
-			let responseCursor = 0;
-			while (responseCursor + 2 <= 响应输入.byteLength) {
-				const dnsLen = (响应输入[responseCursor] << 8) | 响应输入[responseCursor + 1];
-				const dnsStart = responseCursor + 2;
-				const dnsEnd = dnsStart + dnsLen;
-				if (dnsEnd > 响应输入.byteLength) break;
-				const dnsPayload = 响应输入.slice(dnsStart, dnsEnd);
-				const frame = new Uint8Array(地址端口头.byteLength + 4 + dnsPayload.byteLength);
-				frame.set(地址端口头, 0);
-				frame[地址端口头.byteLength] = (dnsPayload.byteLength >>> 8) & 0xff;
-				frame[地址端口头.byteLength + 1] = dnsPayload.byteLength & 0xff;
-				frame[地址端口头.byteLength + 2] = 0x0d;
-				frame[地址端口头.byteLength + 3] = 0x0a;
-				frame.set(dnsPayload, 地址端口头.byteLength + 4);
-				响应帧列表.push(frame);
-				responseCursor = dnsEnd;
-			}
-			dns响应上下文.缓存 = 响应输入.slice(responseCursor);
-			return 响应帧列表.length ? 响应帧列表 : new Uint8Array(0);
-		});
+		const tcpDNS查询 = new Uint8Array(payload.byteLength + 2);
+		tcpDNS查询[0] = payload.byteLength >>> 8;
+		tcpDNS查询[1] = payload.byteLength & 0xff;
+		tcpDNS查询.set(payload, 2);
+		const response = await 查询DNS(tcpDNS查询, request);
+		if (webSocket.readyState !== WebSocket.OPEN) return;
+		await WebSocket发送并等待(webSocket, 拼接字节数据(
+			地址端口头, response.subarray(0, 2), new Uint8Array([13, 10]), response.subarray(2)
+		));
 	}
 
 	if (上下文) 上下文.缓存 = input.slice(cursor);
@@ -2176,6 +2141,7 @@ async function SSAEAD解密(cryptoKey, nonceCounter, ciphertext) {
 }
 
 async function forwardataTCP(host, portNum, rawData, ws, respHeader, remoteConnWrapper, yourUUID, request = null, 反代上下文 = {}, 允许木马反代 = false, 木马反代首包数据 = null, 仅建立连接 = false) {
+	const { TCP并发拨号数, 反代并发拨号数, 预加载竞速拨号 } = 反代上下文.拨号配置 ?? 获取拨号配置({}, request);
 	const ctx反代IP = 反代上下文.反代IP || '';
 	const ctx代理类型 = 反代上下文.代理类型 !== undefined ? 反代上下文.代理类型 : null;
 	const ctx代理全局 = 反代上下文.代理全局 !== undefined ? 反代上下文.代理全局 : false;
@@ -2184,11 +2150,9 @@ async function forwardataTCP(host, portNum, rawData, ws, respHeader, remoteConnW
 	let 反代数组索引 = 0;
 	log(`[TCP转发] 目标: ${host}:${portNum} | 反代IP: ${ctx反代IP} | 反代兜底: ${ctx反代兜底 ? '是' : '否'} | 反代类型: ${ctx代理类型 || 'proxyip'} | 全局: ${ctx代理全局 ? '是' : '否'}`);
 	const 连接超时毫秒 = 1000;
-	let 已通过代理发送首包 = false;
 	const TCP连接 = 创建请求TCP连接器(request);
 	const 使用木马反代 = 允许木马反代 && (反代上下文.木马反代地址 || null);
 	const 木马反代目标 = 使用木马反代 ? 反代上下文.木马反代地址 : null;
-	const 木马反代握手数据 = 使用木马反代 ? 提取木马反代握手数据(木马反代首包数据, rawData) : null;
 	let 待发送响应头 = respHeader;
 	const 取出响应头 = () => {
 		const header = 待发送响应头;
@@ -2222,17 +2186,10 @@ async function forwardataTCP(host, portNum, rawData, ws, respHeader, remoteConnW
 		return true;
 	};
 
-	async function 等待连接建立(remoteSock, timeoutMs = 连接超时毫秒) {
-		await Promise.race([
-			remoteSock.opened,
-			new Promise((_, reject) => setTimeout(() => reject(new Error('连接超时')), timeoutMs))
-		]);
-	}
-
 	async function 打开TCP连接(address, port) {
 		const remoteSock = TCP连接({ hostname: address, port });
 		try {
-			await 等待连接建立(remoteSock);
+			await withTimeout(remoteSock.opened, 连接超时毫秒, '连接超时');
 			return remoteSock;
 		} catch (err) {
 			try { remoteSock?.close?.() } catch (e) { }
@@ -2243,6 +2200,8 @@ async function forwardataTCP(host, portNum, rawData, ws, respHeader, remoteConnW
 	async function 写入首包(remoteSock, data) {
 		if (有效数据长度(data) <= 0) return;
 		const writer = remoteSock.writable.getWriter();
+		// A rejected write may already have delivered bytes to the peer.
+		remoteConnWrapper.已提交数据 = true;
 		try { await writer.write(数据转Uint8Array(data)) }
 		finally { try { writer.releaseLock() } catch (e) { } }
 	}
@@ -2346,6 +2305,7 @@ async function forwardataTCP(host, portNum, rawData, ws, respHeader, remoteConnW
 					return socket;
 				} catch (err) {
 					try { socket?.close?.() } catch (e) { }
+					if (remoteConnWrapper.已提交数据) throw err;
 					log(`[反代连接] 本批连接失败: ${err.message || err}`);
 				}
 			}
@@ -2357,25 +2317,14 @@ async function forwardataTCP(host, portNum, rawData, ws, respHeader, remoteConnW
 		}
 	}
 
-	async function connecttoPry(允许发送首包 = true) {
+	async function connecttoPry() {
 		if (remoteConnWrapper.connectingPromise) {
 			await remoteConnWrapper.connectingPromise;
 			return;
 		}
 		const { generation: 当前连接世代, downlinkDrain } = 开始TCP连接世代(remoteConnWrapper);
 
-		let 本次发送首包 = false, 本次首包数据 = null;
-		if (使用木马反代) {
-			if (允许发送首包 && !已通过代理发送首包 && 有效数据长度(木马反代首包数据) > 0) {
-				本次首包数据 = 木马反代首包数据;
-				本次发送首包 = 有效数据长度(rawData) > 0;
-			} else {
-				本次首包数据 = 木马反代握手数据;
-			}
-		} else {
-			本次发送首包 = 允许发送首包 && !已通过代理发送首包 && 有效数据长度(rawData) > 0;
-			本次首包数据 = 本次发送首包 ? rawData : null;
-		}
+		const 本次首包数据 = 使用木马反代 ? 木马反代首包数据 : rawData;
 
 		const 当前连接任务 = (async () => {
 			let newSocket = null;
@@ -2416,7 +2365,6 @@ async function forwardataTCP(host, portNum, rawData, ws, respHeader, remoteConnW
 					newSocket = await connectProxyIP(`${特征码字典[0]}.tp1.${特征码字典[2]}.xyz`, 1, 本次首包数据, 所有反代数组, ctx反代兜底);
 				}
 				await 安装当前连接(newSocket, 当前连接世代, downlinkDrain);
-				if (本次发送首包) 已通过代理发送首包 = true;
 			} catch (err) {
 				try { newSocket?.close?.() } catch (e) { }
 				if (remoteConnWrapper.generation === 当前连接世代) {
@@ -2436,7 +2384,6 @@ async function forwardataTCP(host, portNum, rawData, ws, respHeader, remoteConnW
 			}
 		}
 	}
-	remoteConnWrapper.retryConnect = async () => connecttoPry(!已通过代理发送首包);
 
 	if (ctx代理类型 && (ctx代理全局 || SOCKS5白名单.some(p => new RegExp(`^${p.replace(/\*/g, '.*')}$`, 'i').test(host)))) {
 		log(`[TCP转发] 启用 SOCKS5/HTTP/HTTPS/TURN/SSTP 全局代理`);
@@ -2456,12 +2403,13 @@ async function forwardataTCP(host, portNum, rawData, ws, respHeader, remoteConnW
 			const initialSocket = await connectDirect(host, portNum, rawData, true);
 			await 安装当前连接(initialSocket, 直连世代, 世代连接.downlinkDrain, async () => {
 				if (remoteConnWrapper.generation !== 直连世代 || remoteConnWrapper.socket !== initialSocket) return;
+				if (remoteConnWrapper.已提交数据) return closeSocketQuietly(ws);
 				await connecttoPry();
 			});
 			if (仅建立连接) return initialSocket;
 		} catch (err) {
 			log(`[TCP转发] 直连 ${host}:${portNum} 失败: ${err.message}`);
-			if (remoteConnWrapper.generation !== 直连世代) throw err;
+			if (remoteConnWrapper.已提交数据 || remoteConnWrapper.generation !== 直连世代) throw err;
 			if (err instanceof Error && err.name === '预加载解析为空') {
 				closeSocketQuietly(ws);
 				throw err;
@@ -2473,44 +2421,70 @@ async function forwardataTCP(host, portNum, rawData, ws, respHeader, remoteConnW
 	}
 }
 
-async function forwardataudp(udpChunk, webSocket, respHeader, request, 响应封装器 = null) {
-	const 请求数据 = 数据转Uint8Array(udpChunk);
-	const 请求字节数 = 请求数据.byteLength;
-	log(`[UDP转发] 收到 DNS 请求: ${请求字节数}B -> 8.8.4.4:53`);
+function 创建DNS分帧器() {
+	const prefix = new Uint8Array(2);
+	let used = 0, frame = null;
+	return function* (bytes) {
+		let offset = 0;
+		while (offset < bytes.length) {
+			if (!frame) {
+				while (used < 2 && offset < bytes.length) prefix[used++] = bytes[offset++];
+				if (used < 2) return;
+				const length = (prefix[0] << 8) | prefix[1];
+				if (length < 12) throw new Error('Invalid DNS message length');
+				frame = new Uint8Array(length + 2);
+				frame.set(prefix);
+			}
+			const count = Math.min(bytes.length - offset, frame.length - used);
+			frame.set(bytes.subarray(offset, offset + count), used);
+			offset += count;
+			used += count;
+			if (used === frame.length) {
+				const complete = frame;
+				frame = null;
+				used = 0;
+				yield complete;
+			}
+		}
+	};
+}
+
+async function 查询DNS(query, request, timeoutMs = 5000) {
+	const socket = 创建请求TCP连接器(request)({ hostname: '8.8.4.4', port: 53 });
+	socket.closed?.catch(() => {});
+	const exchange = async () => {
+		const writer = socket.writable.getWriter();
+		try { await writer.write(query) } finally { writer.releaseLock() }
+		const reader = socket.readable.getReader();
+		const parse = 创建DNS分帧器();
+		try {
+			while (true) {
+				const { value, done } = await reader.read();
+				if (done) throw new Error('Incomplete DNS response');
+				for (const frame of parse(数据转Uint8Array(value))) return frame;
+			}
+		} finally { reader.releaseLock() }
+	};
 	try {
-		const TCP连接 = 创建请求TCP连接器(request);
-		const tcpSocket = TCP连接({ hostname: '8.8.4.4', port: 53 });
-		let 魏烈思Header = respHeader;
-		const writer = tcpSocket.writable.getWriter();
-		await writer.write(请求数据);
-		log(`[UDP转发] DNS 请求已写入上游: ${请求字节数}B`);
-		writer.releaseLock();
-		await tcpSocket.readable.pipeTo(new WritableStream({
-			async write(chunk) {
-				const 原始响应 = 数据转Uint8Array(chunk);
-				log(`[UDP转发] 收到 DNS 响应: ${原始响应.byteLength}B`);
-				const 封装结果 = 响应封装器 ? await 响应封装器(原始响应) : 原始响应;
-				const 发送片段列表 = Array.isArray(封装结果) ? 封装结果 : [封装结果];
-				if (!发送片段列表.length) return;
-				if (webSocket.readyState !== WebSocket.OPEN) return;
-				for (const fragment of 发送片段列表) {
-					const 转发响应 = 数据转Uint8Array(fragment);
-					if (!转发响应.byteLength) continue;
-					if (魏烈思Header) {
-						const response = new Uint8Array(魏烈思Header.length + 转发响应.byteLength);
-						response.set(魏烈思Header, 0);
-						response.set(转发响应, 魏烈思Header.length);
-						await WebSocket发送并等待(webSocket, response.buffer);
-						魏烈思Header = null;
-					} else {
-						await WebSocket发送并等待(webSocket, 转发响应);
-					}
-				}
-			},
-		}));
-	} catch (error) {
-		log(`[UDP转发] DNS 转发失败: ${error?.message || error}`);
+		return await withTimeout(exchange(), timeoutMs, 'DNS timeout');
+	} finally {
+		try { socket.close()?.catch(() => {}) } catch (_) {}
 	}
+}
+
+function 创建DNS转发器(request) {
+	const parse = 创建DNS分帧器();
+	let header = null;
+	return async (chunk, bridge, respHeader = null) => {
+		if (respHeader) header = respHeader;
+		for (const query of parse(数据转Uint8Array(chunk))) {
+			if (bridge.readyState !== WebSocket.OPEN) return;
+			const response = await 查询DNS(query, request);
+			if (bridge.readyState !== WebSocket.OPEN) return;
+			await WebSocket发送并等待(bridge, header ? 拼接字节数据(header, response) : response);
+			header = null;
+		}
+	};
 }
 
 function closeSocketQuietly(socket) {
@@ -2531,7 +2505,7 @@ async function WebSocket发送并等待(webSocket, payload) {
 	if (sendResult && typeof sendResult.then === 'function') await sendResult;
 }
 
-function 创建Grain收纳器(容量, 复制合包结果 = false) {
+function 创建Grain收纳器(容量) {
 	let 队列 = [];
 	let 头 = 0;
 	let 字节数 = 0;
@@ -2602,7 +2576,7 @@ function 创建Grain收纳器(容量, 复制合包结果 = false) {
 			}
 			压缩();
 			const bundled = output.subarray(0, totalBytes);
-			return { chunk: 复制合包结果 ? bundled.slice() : bundled, items };
+			return { chunk: bundled, items };
 		}
 	};
 }
@@ -2688,7 +2662,7 @@ function 创建上行Grain合包流(目标字节 = 上行合包目标字节) {
 	};
 }
 
-function 创建上行写入队列({ 获取写入器, 获取连接任务 = null, 释放写入器, 重试连接, 关闭连接, 名称 = '上行队列' }) {
+function 创建上行写入队列({ 获取写入器, 获取连接任务 = null, 提交数据, 关闭连接, 名称 = '上行队列' }) {
 	const grain = 创建Grain收纳器(上行合包目标字节);
 	let draining = false;
 	let closed = false;
@@ -2723,13 +2697,11 @@ function 创建上行写入队列({ 获取写入器, 获取连接任务 = null, 
 	const bundle = () => {
 		const packed = grain.合包();
 		if (!packed) return null;
-		let allowRetry = true;
 		let completions = null;
 		for (const item of packed.items) {
-			allowRetry = allowRetry && item.allowRetry;
 			if (item.completions) completions = completions ? completions.concat(item.completions) : item.completions;
 		}
-		return { chunk: packed.chunk, allowRetry, completions };
+		return { chunk: packed.chunk, completions };
 	};
 
 	const 等待可用写入器 = async () => {
@@ -2751,21 +2723,11 @@ function 创建上行写入队列({ 获取写入器, 获取连接任务 = null, 
 				const completions = item.completions || null;
 				activeCompletions = completions;
 				try {
-					let writer = await 等待可用写入器();
+					const writer = await 等待可用写入器();
 					if (closed) break;
 					if (!writer) throw new Error(`${名称}: remote writer unavailable`);
-					try {
-						await writer.write(item.chunk);
-					} catch (err) {
-						释放写入器?.();
-						if (closed) break;
-						if (!item.allowRetry || typeof 重试连接 !== 'function') throw err;
-						await 重试连接();
-						if (closed) break;
-						writer = 获取写入器();
-						if (!writer) throw err;
-						await writer.write(item.chunk);
-					}
+					提交数据();
+					await writer.write(item.chunk);
 					settleCompletions(completions);
 				} catch (err) {
 					settleCompletions(completions, err);
@@ -2786,10 +2748,9 @@ function 创建上行写入队列({ 获取写入器, 获取连接任务 = null, 
 		}
 	};
 
-	const enqueue = (data, allowRetry = true, waitForFlush = false) => {
+	const enqueue = (data, waitForFlush = false) => {
 		if (closed) return false;
 		// 首包解析阶段既没有 writer 也没有连接任务；返回 false 交给上层继续协议解析。
-		// 已建立会话的重拨阶段则先收纳，drain 会等待新 writer，避免数据被误当成首包。
 		if (!获取写入器() && !获取连接任务?.()) return false;
 		const chunk = 数据转Uint8Array(data);
 		if (!chunk.byteLength) return true;
@@ -2809,17 +2770,17 @@ function 创建上行写入队列({ 获取写入器, 获取连接任务 = null, 
 			completions = [];
 			completionPromise = new Promise((resolve, reject) => completions.push({ resolve, reject }));
 		}
-		grain.收纳({ chunk, allowRetry, completions });
+		grain.收纳({ chunk, completions });
 		if (!draining) drain();
 		return waitForFlush ? completionPromise.then(() => true) : true;
 	};
 
 	return {
-		写入(data, allowRetry = true) {
-			return enqueue(data, allowRetry, false);
+		写入(data) {
+			return enqueue(data, false);
 		},
-		写入并等待(data, allowRetry = true) {
-			return enqueue(data, allowRetry, true);
+		写入并等待(data) {
+			return enqueue(data, true);
 		},
 		async 等待空() {
 			if (!grain.字节数 && !draining) return;
@@ -2835,7 +2796,9 @@ function 创建上行写入队列({ 获取写入器, 获取连接任务 = null, 
 function 创建下行Grain发送器(webSocket, headerData = null, isActive = null) {
 	const packetCap = 下行Grain包字节;
 	const tailBytes = 下行Grain尾部阈值;
-	const grain = 创建Grain收纳器(packetCap, true);
+	// Native WebSocket.send snapshots bytes. Stream bridges may retain the view.
+	const nativeWS = webSocket instanceof WebSocket;
+	let pending = null, spare = null, buffered = 0;
 	let header = typeof headerData === 'function' ? null : headerData;
 	const 获取响应头 = typeof headerData === 'function' ? headerData : () => {
 		const value = header;
@@ -2867,7 +2830,7 @@ function 创建下行Grain发送器(webSocket, headerData = null, isActive = nul
 	const 检查活动发送错误 = () => {
 		if (!活动发送错误) return;
 		const err = 活动发送错误;
-		grain.清空();
+		buffered = 0;
 		throw err;
 	};
 	const 当前发送器有效 = () => 强制排空 || !isActive || isActive();
@@ -2907,18 +2870,20 @@ function 创建下行Grain发送器(webSocket, headerData = null, isActive = nul
 		flushTimer = null;
 		waitRounds = 0;
 		if (!当前发送器有效()) {
-			grain.清空();
+			buffered = 0;
 			return;
 		}
 		const 发送任务 = (async () => {
-			for (; ;) {
-				if (!当前发送器有效()) {
-					grain.清空();
-					break;
-				}
-				const packed = grain.合包();
-				if (!packed) break;
-				await 串行发送原始块(packed.chunk);
+			while (buffered) {
+				if (!当前发送器有效()) { buffered = 0; break }
+				const batch = pending;
+				const size = buffered;
+				pending = spare;
+				spare = null;
+				buffered = 0;
+				await 串行发送原始块(nativeWS ? batch.subarray(0, size) : batch.slice(0, size));
+				if (!pending) pending = batch;
+				else spare = batch;
 			}
 		})();
 		flushPromise = 发送任务.catch(err => {
@@ -2930,26 +2895,26 @@ function 创建下行Grain发送器(webSocket, headerData = null, isActive = nul
 
 	const scheduleFlush = () => {
 		if (!当前发送器有效()) {
-			grain.清空();
+			buffered = 0;
 			return;
 		}
-		if (grain.为空 || flushTimer) return;
-		if (grain.字节数 >= packetCap || packetCap - grain.字节数 < tailBytes) {
+		if (!buffered || flushTimer) return;
+		if (buffered >= packetCap || packetCap - buffered < tailBytes) {
 			flush().catch(关闭活动连接);
 			return;
 		}
 		flushTimer = setTimeout(() => {
 			flushTimer = null;
 			if (!当前发送器有效()) {
-				grain.清空();
+				buffered = 0;
 				return;
 			}
-			if (grain.为空) return;
-			if (grain.字节数 >= packetCap || packetCap - grain.字节数 < tailBytes) {
+			if (!buffered) return;
+			if (buffered >= packetCap || packetCap - buffered < tailBytes) {
 				flush().catch(关闭活动连接);
 				return;
 			}
-			if (waitRounds < 下行Grain最大等待轮次 && (generation !== scheduledGeneration || grain.字节数 < 下行Grain低水位字节)) {
+			if (waitRounds < 下行Grain最大等待轮次 && (generation !== scheduledGeneration || buffered < 下行Grain低水位字节)) {
 				waitRounds++;
 				scheduledGeneration = generation;
 				scheduleFlush();
@@ -2985,22 +2950,23 @@ function 创建下行Grain发送器(webSocket, headerData = null, isActive = nul
 				const totalBytes = chunk.byteLength;
 				while (offset < totalBytes) {
 					const remainingBytes = totalBytes - offset;
-					if (grain.为空 && remainingBytes >= packetCap) {
+					if (!buffered && remainingBytes >= packetCap) {
 						const sendBytes = Math.min(packetCap, remainingBytes);
 						const view = offset || sendBytes !== totalBytes ? chunk.subarray(offset, offset + sendBytes) : chunk;
 						await 串行发送原始块(view);
 						offset += sendBytes;
 						continue;
 					}
-					const copyBytes = Math.min(packetCap - grain.字节数, totalBytes - offset);
+					const copyBytes = Math.min(packetCap - buffered, totalBytes - offset);
 					if (!copyBytes) {
 						await flush();
 						continue;
 					}
-					grain.收纳({ chunk: offset || copyBytes !== totalBytes ? chunk.subarray(offset, offset + copyBytes) : chunk });
+					(pending ??= new Uint8Array(packetCap)).set(chunk.subarray(offset, offset + copyBytes), buffered);
+					buffered += copyBytes;
 					offset += copyBytes;
 					generation++;
-					if (grain.字节数 >= packetCap || packetCap - grain.字节数 < tailBytes) await flush();
+					if (buffered >= packetCap || packetCap - buffered < tailBytes) await flush();
 					else scheduleFlush();
 				}
 			} catch (err) {
@@ -3066,16 +3032,19 @@ async function connectStreams(remoteSocket, webSocket, headerData, retryFunc, is
 				const { done, value } = await reader.read(new Uint8Array(readBuffer, 0, BYOB单次读取上限));
 				if (!当前连接仍有效()) break;
 				if (done) break;
-				if (!value || value.byteLength === 0) continue;
+				if (!value?.byteLength) {
+					readBuffer = new ArrayBuffer(BYOB单次读取上限);
+					continue;
+				}
 				hasData = true;
 				if (value.byteLength >= 下行Grain包字节) {
 					await 下行发送器.flush();
 					await 下行发送器.直接发送(value);
-					readBuffer = new ArrayBuffer(BYOB单次读取上限);
 				} else {
-					await 下行发送器.发送(value.slice());
-					readBuffer = value.buffer.byteLength >= BYOB单次读取上限 ? value.buffer : new ArrayBuffer(BYOB单次读取上限);
+					await 下行发送器.发送(value);
 				}
+				const 可复用 = value.byteLength < 下行Grain包字节 || webSocket instanceof WebSocket;
+				readBuffer = 可复用 && value.buffer.byteLength >= BYOB单次读取上限 ? value.buffer : new ArrayBuffer(BYOB单次读取上限);
 			}
 		}
 		if (当前连接仍有效()) await 下行发送器.flush();
